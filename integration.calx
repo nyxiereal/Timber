@@ -1,0 +1,73 @@
+module test.timber_local
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundPlayerAction, ServerboundPlayerInput}
+import protocol.state.{State}
+import std.env.{variable}
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+fn check(rig: mut Rig, condition: String) {
+    let reply = answer(mut rig, "execute if {condition}")
+    assert(reply.contains("Test passed"), "{condition}: {reply}")
+}
+
+pub fn main() {
+    let dir = variable("TIMBER_TEST_DIR") else panic("Use make test")
+    var cfg = Settings { dir: "{dir}/plugins", universe: dir.copy(), cache: "{dir}/cache", reports: "{dir}/reports" }
+    cfg.wasm = some(WasmConfig { allow_download: false })
+    let v = load_vanilla_data()
+    var host = PluginHost.boot(cfg, [], some(v.registries.copy()))
+    let notices = host.take_notices()
+    assert(host.load_order == [String("timber")], "{notices}")
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), "{dir}/world", true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let p = rig.join("Steve")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.accept_pending(p)
+    for i in 0..4 {
+        rig.console("fill 0 -60 2 0 -55 2 oak_log")
+        rig.console("fill -1 -54 1 1 -54 3 oak_leaves[distance=1,persistent=false]")
+        rig.console("setblock 1 -54 3 oak_leaves[persistent=true]")
+        if i == 1 { rig.console("fill -1 -54 1 1 -54 3 air") }
+        rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
+        if i == 2 { rig.console("item replace entity Steve weapon.mainhand with stick") }
+        rig.tick_n(8)
+        rig.send(p, packet(ServerboundPlayerInput { flags: if i == 0 { 0u8 } else { 32u8 } }, State.Play))
+        rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: i + 1 }, State.Play))
+        rig.tick_n(32)
+        rig.accept_pending(p)
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+                print("{n}")
+            }
+        }
+        check(mut rig, "block 0 -60 2 air")
+        if i < 3 or variable("LIMIT") != none { check(mut rig, "block 0 -59 2 oak_log") }
+        else if variable("RESERVE") != none {
+            check(mut rig, "block 0 -59 2 air")
+            check(mut rig, "block 0 -58 2 oak_log")
+            check(mut rig, "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=2]")
+        } else {
+            check(mut rig, #"data entity Steve {foodLevel:20,foodSaturationLevel:4.4f}"#)
+            check(mut rig, "block 0 -55 2 air")
+            check(mut rig, "block 0 -54 2 air")
+            check(mut rig, "block 1 -54 3 oak_leaves")
+            check(mut rig, "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=6]")
+            if variable("APPLES") != none { check(mut rig, #"entity @e[type=item,nbt={Item:{id:"minecraft:golden_apple"}}]"#) }
+        }
+    }
+    stopped(mut rig)
+    print("Timber integration passed\n")
+}

@@ -1,0 +1,204 @@
+import calcite.{AbiError, BlockPos, Player, Uuid, RegionCtx, REGISTRY_ENTITY_TYPE, Vec3, World}
+import calcite.attrs.{config, nbt, on, plugin, task}
+import calcite.kit.{BreakTarget, Event, Nbt, TaskOn, from_bytes, poll_breaks, queue_breaks, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "timber", name: "Timber", version: "0.1.0", api: "1.19")
+pub struct Timber {
+    config: Config
+    mined: Mined
+    settle: Settle
+    decay: Decay
+    reward: Reward
+}
+
+@config
+pub struct Config {
+    pub enabled: bool = true
+    pub require_axe: bool = true
+    pub max_logs: i32 = 64
+    pub min_leaves: i32 = 3
+    pub max_leaves: i32 = 256
+    pub reserve_durability: i32 = 1
+    pub logs_per_food: i32 = 10
+    pub fast_decay: bool = true
+    pub apple_percent: i32 = 1
+}
+
+@nbt
+pub struct Job {
+    pub world: i64
+    pub ticket: i64
+    pub player: Uuid
+    pub offset: i32
+    pub cut: List<BlockPos>
+    pub species: String
+}
+
+@nbt
+pub struct Bonus {
+    pub world: i64
+    pub leaves: List<BlockPos>
+}
+
+fn species_of(name: String) -> String? {
+    for s in ["oak", "dark_oak", "birch", "spruce", "jungle", "acacia", "mangrove", "cherry", "pale_oak"] {
+        if name.starts_with("minecraft:{s}_log[") { return some(String(s)) }
+    }
+    return none
+}
+
+fn axe(ctx: RegionCtx, p: Player) -> bool ! AbiError {
+    let data = try ctx.inventory_get(try ctx.player_inventory(p), try ctx.player_selected_slot(p))
+    if data.is_empty() { return false }
+    let Tag.Compound(stack) = try from_bytes(data) else return false
+    let Tag.String(id) = stack["id"] else return false
+    return id.ends_with("_axe")
+}
+
+fn shift(a: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
+    return BlockPos { x: a.x + x, y: a.y + y, z: a.z + z }
+}
+
+fn leaf(name: String, species: String) -> bool {
+    return name.starts_with("minecraft:{species}_leaves[") and name.contains("persistent=false")
+}
+
+fn key(p: BlockPos) -> i64 {
+    return (i64(p.x) << 38) | ((i64(p.z) & 67108863) << 12) | (i64(p.y) & 4095)
+}
+
+@on("player_mined")
+pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Byte(secondary) = e.fields["secondary"] else return
+    let Tag.Int(flags) = e.fields["input_flags"] else return
+    if secondary != 0 or flags & 32 == 0 { return }
+    let Tag.Int(state) = e.fields["state"] else return
+    let species = species_of(try ctx.block_state_name(u32.wrap(state))) else return
+    let p = e.player("player") else return
+    let cfg = try Config.get(ctx)
+    if not cfg.enabled or (cfg.require_axe and not (try axe(ctx, p))) { return }
+    let Tag.Long(raw) = e.fields["world"] else return
+    let Tag.Long(origin) = e.fields["origin"] else return
+    let Tag.IntArray(pos) = e.fields["pos"] else return
+    let world = World { raw: u64.wrap(raw) }
+    let root = BlockPos { x: pos[0], y: pos[1], z: pos[2] }
+    var logs: List<BlockPos> = [root]
+    var targets = List<BreakTarget>()
+    var seen = SortedMap<i64, bool>()
+    seen.insert(key(root), true)
+    var leaves = 0
+    var tall = false
+    var i = 0usize
+    while i < logs.len() {
+        let a = logs[i]
+        for dy in (-1)..2 {
+            if a.y + dy < root.y { continue }
+            for dx in (-1)..2 {
+                for dz in (-1)..2 {
+                    let b = shift(a, dx, dy, dz)
+                    if seen.get(key(b)) != none { continue }
+                    seen.insert(key(b), true)
+                    let ok(id) = ctx.block_get(world, b) else return
+                    if id == 0 { continue }
+                    let name = try ctx.block_state_name(id)
+                    if leaf(name, species) { leaves += 1 }
+                    if not name.starts_with("minecraft:{species}_log[") { continue }
+                    let x = b.x - root.x
+                    let y = b.y - root.y
+                    let z = b.z - root.z
+                    if logs.len() >= usize.wrap(cfg.max_logs.max(1).min(128)) or x*x + y*y + z*z > 256 { return }
+                    if y >= 2 { tall = true }
+                    logs.push(b)
+                    targets.push(BreakTarget { pos: b, expected: id, parent: u32.wrap(i) })
+                }
+            }
+        }
+        i += 1
+    }
+    if not tall or leaves < cfg.min_leaves.max(1) { return }
+    let ok(ticket) = queue_breaks(ctx, p, world, origin, targets, cfg.reserve_durability.max(0)) else return
+    let job = Job { player: try ctx.player_uuid(p), world: raw, ticket: ticket, offset: 0, cut: [root], species: species }
+    _ = try Settle.after(ctx, TaskOn.Player(p), 2, 0, to_bytes(job.to_nbt()))
+}
+
+@task
+pub fn settle(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(saved) = Job.from_nbt(try from_bytes(captures)) else return
+    var job = saved
+    let ok(p) = ctx.player_by_uuid(job.player) else return
+    let ok(page) = poll_breaks(ctx, job.ticket, job.offset) else return
+    for result in page.results {
+        if result.reason == "mined" { job.cut.push(result.pos) }
+        job.offset += 1
+    }
+    if not page.complete() {
+        _ = try Settle.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(job.to_nbt()))
+        return
+    }
+    if job.cut.len() < 2 { return }
+    let cfg = try Config.get(ctx)
+    if cfg.logs_per_food > 0 {
+        let food = try ctx.player_food(p)
+        let cost = f32.nearest(i32.wrap(job.cut.len())) / f32.nearest(cfg.logs_per_food)
+        let left = food.saturation - cost
+        let loss = if left < 0.0f32 { i32.saturate(-left + 0.99999f32) } else { 0 }
+        try ctx.player_set_food(p, (food.food - loss).max(0), left.max(0.0f32))
+    }
+    if cfg.fast_decay {
+        _ = try Decay.after(ctx, TaskOn.Player(p), 10, 0, to_bytes(job.to_nbt()))
+    }
+}
+
+@task
+pub fn decay(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(job) = Job.from_nbt(try from_bytes(captures)) else return
+    let world = World { raw: u64.wrap(job.world) }
+    let cfg = try Config.get(ctx)
+    let chance = if job.species == "oak" or job.species == "dark_oak" { cfg.apple_percent.max(0).min(100) } else { 0 }
+    var queue = job.cut.copy()
+    var seen = SortedMap<i64, bool>()
+    var hits = List<BlockPos>()
+    var i = 0usize
+    let limit = queue.len() + usize.wrap(cfg.max_leaves.max(1).min(512))
+    while i < queue.len() and queue.len() < limit {
+        let a = queue[i]
+        i += 1
+        for (x,y,z) in [(0,1,0),(0,-1,0),(1,0,0),(-1,0,0),(0,0,1),(0,0,-1)] {
+            let b = shift(a,x,y,z)
+            if seen.get(key(b)) != none { continue }
+            seen.insert(key(b), true)
+            let ok(id) = ctx.block_get(world, b) else continue
+            if id == 0 { continue }
+            let name = try ctx.block_state_name(id)
+            if not leaf(name, job.species) or not name.contains("distance=7") { continue }
+            if let err(_) = ctx.block_decay_leaves(world, b, id) { continue }
+            queue.push(b)
+            if chance > 0 and (try ctx.random_u64()) % 100 < u64.wrap(chance) { hits.push(b) }
+            if queue.len() >= limit { break }
+        }
+    }
+    if not hits.is_empty() {
+        let bonus = Bonus { world: job.world, leaves: hits }
+        let p = try ctx.player_by_uuid(job.player)
+        _ = try Reward.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(bonus.to_nbt()))
+    }
+}
+
+@task
+pub fn reward(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(bonus) = Bonus.from_nbt(try from_bytes(captures)) else return
+    let world = World { raw: u64.wrap(bonus.world) }
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String("minecraft:golden_apple"))
+    stack.insert("count", Tag.Int(1))
+    var data = LinkedMap<String, Tag>()
+    data.insert("Item", Tag.Compound(stack))
+    for b in bonus.leaves {
+        let ok(id) = ctx.block_get(world, b) else continue
+        if id != 0 and not (try ctx.block_state_name(id)).starts_with("minecraft:water[") { continue }
+        let at = Vec3 { x: f64(b.x)+0.5, y: f64(b.y)+0.5, z: f64(b.z)+0.5 }
+        _ = try ctx.entity_spawn(world, kind, at, to_bytes(Tag.Compound(data.copy())))
+    }
+}

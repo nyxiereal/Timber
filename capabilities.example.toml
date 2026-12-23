@@ -1,0 +1,2 @@
+[plugins.timber]
+grant = ["mine_as_player", "mine_from_origin"]

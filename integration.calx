@@ -2,8 +2,11 @@ module test.timber_local
 
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
-import protocol.play.{ServerboundPlayerAction, ServerboundPlayerInput}
-import protocol.state.{State}
+import protocol.play.{ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import protocol.ids.{packet_names}
+import protocol.wire.{Reader}
+import protocol.play.{ClientboundRemoveEntities, ClientboundSetEntityData}
 import std.env.{variable}
 import std.crypto.{RsaKey}
 import std.net.{Net}
@@ -14,6 +17,32 @@ import world.pos.{BlockPos}
 fn check(rig: mut Rig, condition: String) {
     let reply = answer(mut rig, "execute if {condition}")
     assert(reply.contains("Test passed"), "{condition}: {reply}")
+}
+
+fn displays(rig: mut Rig, at: usize, expect: i32, removed: i32) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var added = 0
+    var glow = 0
+    var gone = 0
+    for (id, body) in rig.clients[at].play_bytes.take()! {
+        let name = names[usize.wrap(id)].copy()
+        var r = Reader.new(body.copy())
+        if name == "add_entity" and r.varint()! < 0 { added += 1 }
+        if name == "remove_entities" {
+            for entity in ClientboundRemoveEntities.read(mut r)!.entity_ids {
+                if entity < 0 { gone += 1 }
+            }
+        }
+        if name == "set_entity_data" {
+            let data = ClientboundSetEntityData.read(mut r)!
+            if data.entity_id < 0 {
+                if data.items.len() >= 3 and data.items[0] == 0 and data.items[1] == 0 and data.items[2] & 64 != 0 { glow += 1 }
+                else { print("metadata {data.items}") }
+            }
+        }
+    }
+    assert(added == expect and glow == expect and gone == removed, "client {at}: added {added}, glowing {glow}, removed {gone}, expected {expect} and {removed}")
+    rig.clients[at].play_bytes = some([])
 }
 
 pub fn main() {
@@ -30,6 +59,9 @@ pub fn main() {
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let p = rig.join("Steve")
+    let peer = rig.join("Alex")
+    rig.console("tp Alex 3 -60 0")
+    rig.accept_pending(peer)
     rig.console("gamerule random_tick_speed 0")
     rig.console("gamemode survival Steve")
     rig.console("tp Steve 0.5 -60 0.5")
@@ -43,7 +75,36 @@ pub fn main() {
         rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
         if i == 2 { rig.console("item replace entity Steve weapon.mainhand with stick") }
         rig.tick_n(8)
+        rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+        rig.tick_n(4)
+        rig.send(p, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 23.0f32, flags: 1u8 }, State.Play))
+        rig.clients[p].play_bytes = some([])
+        rig.clients[peer].play_bytes = some([])
         rig.send(p, packet(ServerboundPlayerInput { flags: if i == 0 { 0u8 } else { 32u8 } }, State.Play))
+        rig.tick_n(9)
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+                print("{n}")
+            }
+        }
+        let count = if i == 3 and variable("LIMIT") == none and variable("OFF") == none { 6 } else { 0 }
+        displays(mut rig, p, count, 0)
+        displays(mut rig, peer, 0, 0)
+        if count > 0 {
+            rig.send(p, packet(ServerboundMovePlayerRot { y_rot: 90.0f32, x_rot: 23.0f32, flags: 1u8 }, State.Play))
+            rig.tick_n(6)
+            displays(mut rig, p, 0, count)
+            rig.send(p, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 23.0f32, flags: 1u8 }, State.Play))
+            rig.tick_n(6)
+            displays(mut rig, p, count, 0)
+            rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+            rig.tick_n(3)
+            displays(mut rig, p, 0, count)
+            rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+            rig.tick_n(6)
+            displays(mut rig, p, count, 0)
+        }
         rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: i + 1 }, State.Play))
         rig.tick_n(32)
         rig.accept_pending(p)
@@ -53,6 +114,10 @@ pub fn main() {
                 print("{n}")
             }
         }
+        rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+        rig.tick_n(4)
+        displays(mut rig, p, 0, count)
+        displays(mut rig, peer, 0, 0)
         check(mut rig, "block 0 -60 2 air")
         if i < 3 or variable("LIMIT") != none { check(mut rig, "block 0 -59 2 oak_log") }
         else if variable("RESERVE") != none {

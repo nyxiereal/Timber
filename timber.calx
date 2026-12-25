@@ -1,11 +1,17 @@
 import calcite.{AbiError, BlockPos, Player, Uuid, RegionCtx, REGISTRY_ENTITY_TYPE, Vec3, World}
-import calcite.attrs.{config, nbt, on, plugin, task}
+import std.math.{PI, sin, cos}
+import calcite.{CAP_PERSISTENCE, CAP_VIRTUAL, Location, Task, VirtualObject, GAME_MODE_SURVIVAL, FEATURE_VIRTUAL, VIRTUAL_KIND_FAKE_ENTITY}
+import calcite.attrs.{Owner, session, config, nbt, on, plugin, task}
 import calcite.kit.{BreakTarget, Event, Nbt, TaskOn, from_bytes, poll_breaks, queue_breaks, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "timber", name: "Timber", version: "0.1.0", api: "1.19")
+@plugin(id: "timber", name: "Timber", version: "0.2.0", api: "1.19")
 pub struct Timber {
     config: Config
+    preview: Preview
+    control: Control
+    clear: Clear
+    aim: Aim
     mined: Mined
     settle: Settle
     decay: Decay
@@ -14,6 +20,7 @@ pub struct Timber {
 
 @config
 pub struct Config {
+    pub preview: bool = true
     pub enabled: bool = true
     pub require_axe: bool = true
     pub max_logs: i32 = 64
@@ -83,40 +90,15 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.IntArray(pos) = e.fields["pos"] else return
     let world = World { raw: u64.wrap(raw) }
     let root = BlockPos { x: pos[0], y: pos[1], z: pos[2] }
-    var logs: List<BlockPos> = [root]
-    var targets = List<BreakTarget>()
-    var seen = SortedMap<i64, bool>()
-    seen.insert(key(root), true)
-    var leaves = 0
-    var tall = false
-    var i = 0usize
-    while i < logs.len() {
-        let a = logs[i]
-        for dy in (-1)..2 {
-            if a.y + dy < root.y { continue }
-            for dx in (-1)..2 {
-                for dz in (-1)..2 {
-                    let b = shift(a, dx, dy, dz)
-                    if seen.get(key(b)) != none { continue }
-                    seen.insert(key(b), true)
-                    let ok(id) = ctx.block_get(world, b) else return
-                    if id == 0 { continue }
-                    let name = try ctx.block_state_name(id)
-                    if leaf(name, species) { leaves += 1 }
-                    if not name.starts_with("minecraft:{species}_log[") { continue }
-                    let x = b.x - root.x
-                    let y = b.y - root.y
-                    let z = b.z - root.z
-                    if logs.len() >= usize.wrap(cfg.max_logs.max(1).min(128)) or x*x + y*y + z*z > 256 { return }
-                    if y >= 2 { tall = true }
-                    logs.push(b)
-                    targets.push(BreakTarget { pos: b, expected: id, parent: u32.wrap(i) })
-                }
-            }
+    if cfg.preview and (try ctx.has_capability(CAP_PERSISTENCE)) {
+        var view = try Preview.of(ctx, p)
+        if view.refresh != 0 {
+            hide(ctx, mut view)
+            try view.put(ctx, p)
         }
-        i += 1
     }
-    if not tall or leaves < cfg.min_leaves.max(1) { return }
+    let targets = try tree(ctx, world, root, species, cfg)
+    if targets.is_empty() { return }
     let ok(ticket) = queue_breaks(ctx, p, world, origin, targets, cfg.reserve_durability.max(0)) else return
     let job = Job { player: try ctx.player_uuid(p), world: raw, ticket: ticket, offset: 0, cut: [root], species: species }
     _ = try Settle.after(ctx, TaskOn.Player(p), 2, 0, to_bytes(job.to_nbt()))
@@ -164,8 +146,8 @@ pub fn decay(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     while i < queue.len() and queue.len() < limit {
         let a = queue[i]
         i += 1
-        for (x,y,z) in [(0,1,0),(0,-1,0),(1,0,0),(-1,0,0),(0,0,1),(0,0,-1)] {
-            let b = shift(a,x,y,z)
+        for (x, y, z) in [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+            let b = shift(a, x, y, z)
             if seen.get(key(b)) != none { continue }
             seen.insert(key(b), true)
             let ok(id) = ctx.block_get(world, b) else continue
@@ -198,7 +180,209 @@ pub fn reward(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     for b in bonus.leaves {
         let ok(id) = ctx.block_get(world, b) else continue
         if id != 0 and not (try ctx.block_state_name(id)).starts_with("minecraft:water[") { continue }
-        let at = Vec3 { x: f64(b.x)+0.5, y: f64(b.y)+0.5, z: f64(b.z)+0.5 }
+        let at = Vec3 { x: f64(b.x) + 0.5, y: f64(b.y) + 0.5, z: f64(b.z) + 0.5 }
         _ = try ctx.entity_spawn(world, kind, at, to_bytes(Tag.Compound(data.copy())))
     }
+}
+
+fn tree(ctx: RegionCtx, world: World, root: BlockPos, species: String, cfg: Config) -> List<BreakTarget> ! AbiError {
+    var logs: List<BlockPos> = [root]
+    var targets = List<BreakTarget>()
+    var seen = SortedMap<i64, bool>()
+    seen.insert(key(root), true)
+    var leaves = 0
+    var tall = false
+    var i = 0usize
+    while i < logs.len() {
+        let a = logs[i]
+        for dy in (-1)..2 {
+            if a.y + dy < root.y { continue }
+            for dx in (-1)..2 {
+                for dz in (-1)..2 {
+                    let b = shift(a, dx, dy, dz)
+                    if seen.get(key(b)) != none { continue }
+                    seen.insert(key(b), true)
+                    let ok(id) = ctx.block_get(world, b) else return []
+                    if id == 0 { continue }
+                    let name = try ctx.block_state_name(id)
+                    if leaf(name, species) { leaves += 1 }
+                    if not name.starts_with("minecraft:{species}_log[") { continue }
+                    let x = b.x - root.x
+                    let y = b.y - root.y
+                    let z = b.z - root.z
+                    if logs.len() >= usize.wrap(cfg.max_logs.max(1).min(128)) or x * x + y * y + z * z > 256 { return [] }
+                    if y >= 2 { tall = true }
+                    logs.push(b)
+                    targets.push(BreakTarget { pos: b, expected: id, parent: u32.wrap(i) })
+                }
+            }
+        }
+        i += 1
+    }
+    if not tall or leaves < cfg.min_leaves.max(1) { return [] }
+    return targets
+}
+
+@session(per: Owner.Player)
+pub struct Preview {
+    pub task_id: i64 = 0
+    pub handles: List<i64> = []
+    pub positions: List<i64> = []
+    pub world: i64 = 0
+    pub root: i64 = 0
+    pub refresh: i64 = 0
+}
+
+fn hide(ctx: RegionCtx, view: mut Preview) {
+    for h in view.handles {
+        if let err(_) = ctx.virtual_destroy(VirtualObject { raw: u64.wrap(h) }) { continue }
+    }
+    view.handles = []
+    view.positions = []
+    view.refresh = 0
+}
+
+fn stop(ctx: RegionCtx, p: Player) ! AbiError {
+    if not (try ctx.has_capability(CAP_PERSISTENCE)) { return }
+    var view = try Preview.of(ctx, p)
+    if view.task_id == 0 { return }
+    hide(ctx, mut view)
+    if let err(_) = ctx.task_cancel(Task { raw: u64.wrap(view.task_id) }) {}
+    view.task_id = 0
+    try view.put(ctx, p)
+}
+
+@on("player_quit")
+pub fn clear(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try stop(ctx, p)
+}
+
+@on("player_action")
+pub fn control(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(action) = e.fields["action"] else return
+    if action != "sneak_start" and action != "sneak_stop" { return }
+    let p = e.player("player") else return
+    if action == "sneak_stop" {
+        try stop(ctx, p)
+        return
+    }
+    let cfg = try Config.get(ctx)
+    if not cfg.enabled or not cfg.preview or not (try ctx.has_feature(FEATURE_VIRTUAL)) { return }
+    if not (try ctx.has_capability(CAP_VIRTUAL)) or not (try ctx.has_capability(CAP_PERSISTENCE)) { return }
+    var view = try Preview.of(ctx, p)
+    if view.task_id != 0 { return }
+    let timer = try Aim.after(ctx, TaskOn.Player(p), 1, 4, to_bytes((try ctx.player_uuid(p)).to_nbt()))
+    view.task_id = i64.wrap(timer.raw)
+    try view.put(ctx, p)
+}
+
+// Walk voxel boundaries up to survival reach from crouching eye height.
+fn crossing(v: f64, d: f64) -> f64 {
+    if d == 0.0 { return 100.0 }
+    return (v.floor() + (if d > 0.0 { 1.0 } else { 0.0 }) - v) / d
+}
+
+fn ray(ctx: RegionCtx, w: World, at: Location) -> (BlockPos, String)? {
+    let yaw = f64(at.yaw) * PI / 180.0
+    let pitch = f64(at.pitch) * PI / 180.0
+    let x = -sin(yaw) * cos(pitch)
+    let y = -sin(pitch)
+    let z = cos(yaw) * cos(pitch)
+    let eye = at.y + 1.27
+    var b = BlockPos { x: i32.saturate(at.x.floor()), y: i32.saturate(eye.floor()), z: i32.saturate(at.z.floor()) }
+    var tx = crossing(at.x, x)
+    var ty = crossing(eye, y)
+    var tz = crossing(at.z, z)
+    while tx.min(ty).min(tz) <= 4.5 {
+        if tx <= ty and tx <= tz {
+            b.x += if x > 0.0 { 1 } else { -1 }
+            tx += 1.0 / x.abs()
+        } else if ty <= tz {
+            b.y += if y > 0.0 { 1 } else { -1 }
+            ty += 1.0 / y.abs()
+        } else {
+            b.z += if z > 0.0 { 1 } else { -1 }
+            tz += 1.0 / z.abs()
+        }
+        let ok(id) = ctx.block_get(w, b) else return none
+        if id == 0 { continue }
+        let ok(name) = ctx.block_state_name(id) else return none
+        if name.starts_with("minecraft:water[") or name == "minecraft:cave_air" { continue }
+        let species = species_of(name) else return none
+        return some((b, species))
+    }
+    return none
+}
+
+fn display(ctx: RegionCtx, p: Player, dimension: String, pos: BlockPos, species: String) -> i64 ! AbiError {
+    var block = LinkedMap<String, Tag>()
+    block.insert("Name", Tag.String("minecraft:{species}_log"))
+    var data = LinkedMap<String, Tag>()
+    data.insert("block_state", Tag.Compound(block))
+    data.insert("Glowing", Tag.Byte(1))
+    data.insert("glow_color_override", Tag.Int(16763904))
+    var spec = LinkedMap<String, Tag>()
+    spec.insert("type", Tag.String("minecraft:block_display"))
+    spec.insert("world", Tag.String(dimension.copy()))
+    spec.insert("pos", Tag.List([Tag.Double(f64(pos.x)), Tag.Double(f64(pos.y)), Tag.Double(f64(pos.z))]))
+    spec.insert("nbt", Tag.Compound(data))
+    let obj = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))
+    if let err(e) = ctx.virtual_show(obj, p) {
+        try ctx.virtual_destroy(obj)
+        fail e
+    }
+    return i64.wrap(obj.raw)
+}
+
+@task
+pub fn aim(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(uuid) = Uuid.from_nbt(try from_bytes(captures)) else return
+    let ok(p) = ctx.player_by_uuid(uuid) else return
+    var view = try Preview.of(ctx, p)
+    if view.task_id == 0 { return }
+    let cfg = try Config.get(ctx)
+    if not cfg.enabled or not cfg.preview or (try ctx.entity_snapshot(try ctx.player_entity(p))).flags & 2 == 0 {
+        try stop(ctx, p)
+        return
+    }
+    let at = try ctx.player_location(p)
+    let w = World { raw: at.world }
+    let eligible = (try ctx.player_game_mode(p)) == GAME_MODE_SURVIVAL and (not cfg.require_axe or (try axe(ctx, p)))
+    let hit = if eligible { ray(ctx, w, at) } else { none }
+    let (root, species) = hit else {
+        if view.refresh != 0 {
+            hide(ctx, mut view)
+            try view.put(ctx, p)
+        }
+        return
+    }
+    let now = try ctx.server_tick()
+    if view.world == i64.wrap(w.raw) and view.root == key(root) and now < view.refresh { return }
+    let targets = try tree(ctx, w, root, species, cfg)
+    var keys: List<i64> = [key(root)]
+    for target in targets { keys.push(key(target.pos)) }
+    if view.world == i64.wrap(w.raw) and view.positions == keys {
+        view.refresh = now + 20
+        try view.put(ctx, p)
+        return
+    }
+    hide(ctx, mut view)
+    view.positions = keys
+    view.world = i64.wrap(w.raw)
+    view.root = key(root)
+    view.refresh = now + 20
+    if not targets.is_empty() {
+        let dim = try ctx.world_name(w)
+        var positions: List<BlockPos> = [root]
+        for target in targets { positions.push(target.pos) }
+        for pos in positions {
+            let ok(h) = display(ctx, p, dim, pos, species) else {
+                hide(ctx, mut view)
+                break
+            }
+            view.handles.push(h)
+        }
+    }
+    try view.put(ctx, p)
 }

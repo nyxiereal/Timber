@@ -1,5 +1,5 @@
 id = "timber"
 name = "Timber"
-version = "0.1.0"
+version = "0.2.0"
 api_version = "1.19"
-capabilities = ["events", "world_write", "mine_as_player", "mine_from_origin"]
+capabilities = ["virtual", "persistence", "events", "world_write", "mine_as_player", "mine_from_origin"]

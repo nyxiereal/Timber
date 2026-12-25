@@ -1,2 +1,2 @@
 [plugins.timber]
-grant = ["mine_as_player", "mine_from_origin"]
+grant = ["virtual", "persistence", "mine_as_player", "mine_from_origin"]
